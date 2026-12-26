@@ -227,10 +227,16 @@ await runBars({
       }
     }
     for (const s of tier2Syms) {
-      targets.set(s, (state.equity * BigInt(DIP2_WEIGHT_BPS)) / BPS);
+      const v = vols.get(s);
+      const f = v === undefined ? 10_000n : volFactorBps(v);
+      const base = (state.equity * BigInt(DIP2_WEIGHT_BPS)) / BPS;
+      targets.set(s, (base * f) / 10_000n);
     }
 
     // 6. Activity floor: one small momentum nibble while fills are short.
+    //    The nibble is skipped when the best symbol is too volatile, so the
+    //    floor does not chase a whipsawing name just to fill the quota, and
+    //    its weight is scaled by the same volatility factor as core entries.
     if (
       floorPos === null &&
       fills < FLOOR_MIN_TRADES &&
@@ -245,6 +251,8 @@ await runBars({
         const now = hist[hist.length - 1]!;
         const then = hist[hist.length - 1 - FLOOR_LOOKBACK]!;
         if (now <= then) continue; // needs a positive 6-bar return
+        const v = vols.get(symbol);
+        if (v !== undefined && v > BigInt(VOL_MAX_BPS)) continue; // too volatile
         if (best === null) {
           best = symbol;
           continue;
@@ -258,7 +266,10 @@ await runBars({
       }
     }
     if (floorPos !== null && !targets.has(floorPos.symbol)) {
-      targets.set(floorPos.symbol, (state.equity * BigInt(FLOOR_WEIGHT_BPS)) / BPS);
+      const v = vols.get(floorPos.symbol);
+      const f = v === undefined ? 10_000n : volFactorBps(v);
+      const base = (state.equity * BigInt(FLOOR_WEIGHT_BPS)) / BPS;
+      targets.set(floorPos.symbol, (base * f) / 10_000n);
     }
 
     // 7. Turn targets into orders. Sells first (a sell's proceeds never fund
