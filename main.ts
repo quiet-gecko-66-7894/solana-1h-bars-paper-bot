@@ -5,9 +5,19 @@
 // FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF):
 //   - Core: buy a symbol when its close falls 3% or more below its 12-bar EMA
 //     AND the bar closes up versus the previous bar (reversal confirmation:
-//     it buys the bounce, not the falling knife). Exit at +2% take-profit,
-//     -4% stop-loss, or after 10 bars. Active entries share the capital
-//     equally (each capped at the 25% max-weight cap).
+//     it buys the bounce, not the falling knife). Entries are skipped when the
+//     symbol's recent volatility is extreme (mean absolute 1-bar move above
+//     5% over 6 bars) — a dip in a violently whipsawing market is noise, not
+//     a bounce setup.
+//   - Exits: a trailing stop replaces the fixed take-profit. Each entry tracks
+//     its high-water mark (highest close since entry); once the position is up
+//     1% the trail arms, and it exits when the close falls 1% below the high.
+//     The -4% stop-loss and the 10-bar max hold still apply. Winners run past
+//     the old +2% cap instead of being sold at the first small gain.
+//   - Sizing: core entries share capital equally (each capped at the 25%
+//     max-weight cap), scaled by volatility — a symbol whose 6-bar mean move
+//     is at the 2% reference gets full weight, one at 4% gets half, so the
+//     bot risks less on the jumpier names (risk-parity sizing).
 //   - Guardrail tier: while fewer than 8 fills have landed and at least 36
 //     bars have passed, the same confirmed-dip entry is also taken at a
 //     shallower 1.5% dip, at a small 10% weight, so a quiet window still
@@ -43,9 +53,14 @@ const EMA_SPAN = 12; // bars
 const DIP_BPS = 300; // core entry: close 3% below the 12-bar EMA
 const DIP2_BPS = 150; // guardrail tier: 1.5% dip, only while fills < 8
 const DIP2_FROM_BAR = 36;
-const TAKE_PROFIT_BPS = 200; // +2% from the fill price
 const STOP_LOSS_BPS = 400; // -4% from the entry close
 const MAX_HOLD_BARS = 10;
+const TRAIL_BPS = 100; // trailing exit: 1% below the high-water mark
+const TRAIL_ARM_BPS = 100; // trail arms once the position is up 1%
+const VOL_LOOKBACK = 6; // bars for the volatility measure
+const VOL_MAX_BPS = 500; // skip entries when the 6-bar mean move exceeds 5%
+const VOL_REF_BPS = 200; // sizing reference: 2% mean move gets full weight
+const VOL_MIN_FACTOR_BPS = 5000; // sizing floor: never below 50% weight
 const DIP2_WEIGHT_BPS = 1000; // 10% of equity per guardrail-tier entry
 const FLOOR_FROM_BAR = 44;
 const FLOOR_MIN_TRADES = 8;
@@ -59,7 +74,10 @@ const MAX_SLIPPAGE_BPS = 10_000; // wide open, as the house baselines do
 // --- per-symbol history (bigint closes, oldest first) ---
 const closes = new Map<string, bigint[]>();
 const ema = new Map<string, bigint>(); // 12-bar EMA, in raw price units
-const entry = new Map<string, { price: bigint; bar: number; tier2: boolean }>();
+// Each open core entry records its fill close, the bar it opened on, whether
+// it is a guardrail-tier entry, and its high-water mark (highest close since
+// entry) so the trailing stop can trail it.
+const entry = new Map<string, { price: bigint; bar: number; tier2: boolean; high: bigint }>();
 let floorPos: { symbol: string; price: bigint; bar: number } | null = null;
 let fills = 0;
 
@@ -74,6 +92,43 @@ function cmpFrac(a: bigint, b: bigint, c: bigint, d: bigint): number {
   const l = a * d;
   const r = c * b;
   return l < r ? -1 : l > r ? 1 : 0;
+}
+
+/**
+ * Mean absolute 1-bar close change over the last VOL_LOOKBACK closes, in
+ * basis points. Pure integer arithmetic: each move is |c[i] - c[i-1]| scaled
+ * by 10_000 / c[i-1], then averaged over the VOL_LOOKBACK - 1 moves. The
+ * caller must ensure hist holds at least VOL_LOOKBACK closes; otherwise the
+ * window is incomplete and the result is meaningless. A high value means the
+ * symbol is whipsawing (its "dips" are noise); a low value means it moves in
+ * clean, tradeable steps.
+ */
+function volBps(hist: bigint[]): bigint {
+  const n = hist.length;
+  const start = n - VOL_LOOKBACK;
+  let sum = 0n;
+  for (let i = start + 1; i < n; i++) {
+    const prev = hist[i - 1]!;
+    const cur = hist[i]!;
+    const diff = cur >= prev ? cur - prev : prev - cur;
+    sum += (diff * 10_000n) / prev;
+  }
+  return sum / BigInt(VOL_LOOKBACK - 1);
+}
+
+/**
+ * Volatility sizing factor for a symbol, in basis points of the base weight.
+ * A symbol at the VOL_REF_BPS reference (2% mean move) gets full weight;
+ * a jumpier one gets proportionally less, down to the VOL_MIN_FACTOR_BPS
+ * floor (50%). The factor is clamped to [floor, 100%], so sizing can only
+ * shrink a weight, never grow it past the equal-share target.
+ */
+function volFactorBps(v: bigint): bigint {
+  if (v <= 0n) return 10_000n;
+  const f = (BigInt(VOL_REF_BPS) * 10_000n) / v;
+  if (f > 10_000n) return 10_000n;
+  if (f < BigInt(VOL_MIN_FACTOR_BPS)) return BigInt(VOL_MIN_FACTOR_BPS);
+  return f;
 }
 
 await runBars({
@@ -100,13 +155,21 @@ await runBars({
     const k = batch.seq;
     const symbols = state.hello.symbols.map((s) => s.symbol);
 
-    // 3. Exits for core entries: take-profit, stop-loss, max hold.
+    // 3. Exits for core entries: trailing stop, stop-loss, max hold. The
+    //    trailing stop trails the entry's high-water mark: once the position
+    //    is up TRAIL_ARM_BPS the trail arms, and a close TRAIL_BPS below the
+    //    high exits. Before the trail arms only the stop-loss and max hold
+    //    can end the entry, so a fresh entry is never shaken out by a 1%
+    //    wobble. The high-water mark is updated on every batch.
     for (const [symbol, e] of [...entry]) {
       const c = state.close(symbol);
       if (c === null) continue;
-      const up = (c * 10_000n) >= (e.price * BigInt(10_000 + TAKE_PROFIT_BPS));
+      if (c > e.high) e.high = c;
+      const armed = (e.high * 10_000n) >= (e.price * BigInt(10_000 + TRAIL_ARM_BPS));
+      const trailLevel = (e.high * BigInt(10_000 - TRAIL_BPS)) / 10_000n;
+      const trailed = armed && c <= trailLevel;
       const down = (c * 10_000n) <= (e.price * BigInt(10_000 - STOP_LOSS_BPS));
-      if (up || down || k - e.bar >= MAX_HOLD_BARS) entry.delete(symbol);
+      if (trailed || down || k - e.bar >= MAX_HOLD_BARS) entry.delete(symbol);
     }
     // Floor exit.
     if (floorPos !== null) {
@@ -118,7 +181,16 @@ await runBars({
       }
     }
 
-    // 4. New core entries: confirmed dip below the EMA.
+    // Volatility per symbol, from the closes history. Computed once per batch
+    // and shared by the entry filter (step 4) and the sizing (step 5).
+    const vols = new Map<string, bigint>();
+    for (const symbol of symbols) {
+      const hist = closes.get(symbol) ?? [];
+      if (hist.length >= VOL_LOOKBACK) vols.set(symbol, volBps(hist));
+    }
+
+    // 4. New core entries: confirmed dip below the EMA, skipped when the
+    //    symbol is too volatile to trust the dip.
     const tier2Active = fills < FLOOR_MIN_TRADES && k >= DIP2_FROM_BAR;
     for (const symbol of symbols) {
       if (entry.has(symbol)) continue;
@@ -127,14 +199,18 @@ await runBars({
       const e = ema.get(symbol);
       if (c === null || e === undefined || hist.length < 2) continue;
       if (c <= hist[hist.length - 2]) continue; // reversal confirmation: bar closed up
+      const v = vols.get(symbol);
+      if (v !== undefined && v > BigInt(VOL_MAX_BPS)) continue; // too volatile: dip is noise
       const dipBps = tier2Active ? DIP2_BPS : DIP_BPS;
       if ((c * 10_000n) <= (e * BigInt(10_000 - dipBps))) {
-        entry.set(symbol, { price: c, bar: k, tier2: tier2Active && (c * 10_000n) > (e * BigInt(10_000 - DIP_BPS)) });
+        entry.set(symbol, { price: c, bar: k, tier2: tier2Active && (c * 10_000n) > (e * BigInt(10_000 - DIP_BPS)), high: c });
       }
     }
 
-    // 5. Target weights: core entries share capital equally; tier-2 entries
-    //    take a fixed small weight; the floor position takes its small weight.
+    // 5. Target weights: core entries share capital equally, each scaled by
+    //    its volatility factor (calmer names get the full share, jumpier ones
+    //    less); tier-2 entries take a fixed small weight; the floor position
+    //    takes its small weight.
     const coreSyms = [...entry].filter(([, e]) => !e.tier2).map(([s]) => s);
     const tier2Syms = [...entry].filter(([, e]) => e.tier2).map(([s]) => s);
     const targets = new Map<string, bigint>(); // symbol -> target notional (quote units)
@@ -144,7 +220,11 @@ await runBars({
     if (coreSyms.length > 0) {
       let w = state.equity / BigInt(coreSyms.length);
       if (w > weightCap) w = weightCap;
-      for (const s of coreSyms) targets.set(s, w);
+      for (const s of coreSyms) {
+        const v = vols.get(s);
+        const f = v === undefined ? 10_000n : volFactorBps(v);
+        targets.set(s, (w * f) / 10_000n);
+      }
     }
     for (const s of tier2Syms) {
       targets.set(s, (state.equity * BigInt(DIP2_WEIGHT_BPS)) / BPS);
