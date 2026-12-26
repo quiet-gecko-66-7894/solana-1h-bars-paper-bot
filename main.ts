@@ -36,7 +36,8 @@
 // latency): 72-bar windows of the dev data: mean net PnL -$27, worst -$74,
 // beats buy-and-hold in 8 of 9 windows, at least 9 trades in every window,
 // max drawdown <= 3.5%. Full 136-bar dev window, graded by the kit:
-// -$26.54 (vs buy-and-hold -$869), 35 trades, max drawdown 3.5%.
+// -$37.05 (vs buy-and-hold -$869), 40 trades over 4 symbols, 60% win rate,
+// max drawdown 3.85%, 0 rejected orders, guardrails met.
 
 import {
   BPS,
